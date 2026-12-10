@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Feed/Feed.csproj" />
+  <Project Path="Workloads/Workloads.csproj" />
+</Solution>
