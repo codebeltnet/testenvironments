@@ -1,0 +1,96 @@
+name: Container validation
+
+on:
+  workflow_call:
+    inputs:
+      retain:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./tests/BuildAndPublish.Tests.ps1
+        shell: pwsh
+      - id: plan
+        run: ./tools/Get-ImagePlan.ps1
+        shell: pwsh
+
+  native:
+    needs: plan
+    name: ${{ matrix.image.variant }} on ${{ matrix.host.cpu }}
+    runs-on: ${{ matrix.host.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+        host:
+          - {cpu: amd64, runner: ubuntu-26.04}
+          - {cpu: arm64, runner: ubuntu-26.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare OCI tooling
+        run: |
+          docker version
+          docker buildx version
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+          skopeo --version
+          docker buildx create --use --driver docker-container \
+            --driver-opt image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - name: Build once and load the candidate from its OCI export
+        env:
+          CPU: ${{ matrix.host.cpu }}
+          BUILD_ARGS: ${{ matrix.image.buildArgs }}
+        run: |
+          test "$(docker version --format '{{.Server.Arch}}')" = "$CPU"
+          revision=$(git rev-parse HEAD)
+          docker buildx build --platform "linux/$CPU" --build-arg "$BUILD_ARGS" \
+            --label "org.opencontainers.image.revision=$revision" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --provenance=mode=min \
+            --sbom=generator=docker/buildkit-syft-scanner@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430 \
+            --output type=oci,dest=image.tar .
+          config=$(python3 tools/oci.py stage image.tar staging "$CPU" "$revision")
+          skopeo copy oci:staging:candidate docker-archive:candidate.tar:runner-test:local
+          docker load --input candidate.tar
+          rm candidate.tar
+          python3 tools/oci.py loaded runner-test:local "$config"
+      - name: Exercise the exact SDKs in the candidate
+        env:
+          CPU: ${{ matrix.host.cpu }}
+          VERSIONS: ${{ toJSON(matrix.image.versions) }}
+        shell: pwsh
+        run: |
+          ./tests/Test-Image.ps1 -Image runner-test:local -Architecture $env:CPU -SdkVersion (ConvertFrom-Json $env:VERSIONS) -RequireNative
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.retain && matrix.image.publish
+        with:
+          name: native-${{ matrix.image.variant }}-${{ matrix.host.cpu }}
+          path: image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  quality:
+    name: Native quality gate
+    if: always()
+    needs: [plan, native]
+    runs-on: ubuntu-26.04
+    steps:
+      - env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          MATRIX_RESULT: ${{ needs.native.result }}
+        run: test "$PLAN_RESULT" = success && test "$MATRIX_RESULT" = success

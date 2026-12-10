@@ -1,0 +1,42 @@
+name: Deploy to Docker Hub
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-hub-production
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.repository == 'codebeltnet/testenvironments' && !github.event.release.prerelease
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    environment: Production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release source and install OCI transfer tooling
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Promote verified indexes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+          DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+        run: |
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/testenvironments-auth.json"
+          trap 'rm -f -- "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$DOCKER_HUB_TOKEN" | skopeo login --username "$DOCKER_HUB_USERNAME" --password-stdin docker.io
+          unset DOCKER_HUB_TOKEN DOCKER_HUB_USERNAME
+          bash tools/release.sh deploy
