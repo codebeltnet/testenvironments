@@ -1,4 +1,4 @@
-name: Deploy to Docker Hub
+name: Deploy Docker Hub images
 
 on:
   release:
@@ -22,8 +22,10 @@ env:
 
 jobs:
   resolve:
+    name: Resolve approved published release
     if: github.repository == 'codebeltnet/testenvironments' && ((github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
       actions: read
       contents: read
@@ -33,9 +35,11 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       deployment-sha: ${{ steps.resolve.outputs.deployment-sha }}
     steps:
-      - uses: codebeltnet/git-checkout@v1
+      - name: Checkout deployment tooling from main
+        uses: codebeltnet/git-checkout@v1
         with:
           ref: main
+
       - id: resolve
         name: Resolve approved immutable release and verify attachment inventory
         shell: pwsh
@@ -43,8 +47,69 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ./tools/Release.ps1 Resolve
 
-  promote:
+  verify:
+    name: Verify durable OCI release artifacts (SDK ${{ matrix.image.variant }})
     needs: resolve
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      attestations: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.resolve.outputs.images) }}
+    env:
+      VARIANT: ${{ matrix.image.variant }}
+      RELEASE_REVISION: ${{ needs.resolve.outputs.revision }}
+    steps:
+      - name: Checkout pinned deployment tooling
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ needs.resolve.outputs.deployment-sha }}
+
+      - name: Install .NET SDK
+        uses: codebeltnet/install-dotnet@v3
+        with:
+          versionPrecision: patch
+
+      - name: Reconstruct and verify the exact release archive and originating signature
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/Release.ps1 Restore -Variant $env:VARIANT
+
+      - id: verify
+        name: Verify reconstructed OCI archive with Codebelt verifier
+        uses: codebeltnet/oci-artifact-verify@v1
+        with:
+          archive-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar
+          checksum-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar.sha256
+          version: ${{ needs.resolve.outputs.version }}
+          revision: ${{ needs.resolve.outputs.revision }}
+
+      - name: Confirm verifier digest matches the release record
+        shell: pwsh
+        env:
+          VERIFIED_DIGEST: ${{ steps.verify.outputs.digest }}
+        run: |
+          $record = Get-Content -LiteralPath "out/$env:VARIANT.verification.json" -Raw | ConvertFrom-Json
+          if ($record.indexDigest -cne $env:VERIFIED_DIGEST) {
+            throw "OCI verifier digest '$env:VERIFIED_DIGEST' does not match release record digest '$($record.indexDigest)'."
+          }
+
+      - name: Preserve verification record for the deployment summary
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployment-verification-${{ matrix.image.variant }}
+          path: out/${{ matrix.image.variant }}.verification.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  promote:
+    name: Promote verified OCI images to Docker Hub (SDK ${{ matrix.image.variant }})
+    needs: [resolve, verify]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     environment: Production
@@ -59,27 +124,35 @@ jobs:
       VARIANT: ${{ matrix.image.variant }}
       RELEASE_REVISION: ${{ needs.resolve.outputs.revision }}
     steps:
-      - uses: codebeltnet/git-checkout@v1
+      - name: Checkout pinned deployment tooling
+        uses: codebeltnet/git-checkout@v1
         with:
           ref: ${{ needs.resolve.outputs.deployment-sha }}
-      - uses: codebeltnet/install-dotnet@v3
+
+      - name: Install .NET SDK
+        uses: codebeltnet/install-dotnet@v3
         with:
           versionPrecision: patch
+
       - name: Reconstruct and verify the exact release archive and originating signature
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./tools/Release.ps1 Restore -Variant $env:VARIANT
+
       - id: verify
+        name: Verify reconstructed OCI archive with Codebelt verifier
         uses: codebeltnet/oci-artifact-verify@v1
         with:
           archive-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar
           checksum-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar.sha256
           version: ${{ needs.resolve.outputs.version }}
           revision: ${{ needs.resolve.outputs.revision }}
-      - name: Install OCI transfer tooling
+
+      - name: Install OCI transfer tool
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
-      - name: Promote the verified index and check anonymous consumption
+
+      - name: Authenticate, promote without rebuild, and verify anonymous consumption
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -97,3 +170,51 @@ jobs:
           finally {
             Remove-Item -LiteralPath $env:REGISTRY_AUTH_FILE -ErrorAction SilentlyContinue
           }
+
+      - name: Preserve promotion record for the deployment summary
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployment-promotion-${{ matrix.image.variant }}
+          path: out/${{ matrix.image.variant }}.promotion.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  report:
+    name: Report deployment outcome
+    if: always() && github.repository == 'codebeltnet/testenvironments'
+    needs: [resolve, verify, promote]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - name: Checkout deployment tooling from main
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ needs.resolve.outputs.deployment-sha || 'main' }}
+
+      - name: Download verification records
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: deployment-verification-*
+          path: records
+          merge-multiple: true
+
+      - name: Download promotion records
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: deployment-promotion-*
+          path: records
+          merge-multiple: true
+
+      - name: Write deployment summary from verified records
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: ./tools/Report.ps1 Deployment

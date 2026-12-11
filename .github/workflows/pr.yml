@@ -1,4 +1,4 @@
-name: Pull request
+name: PR Flow
 
 on:
   pull_request:
@@ -7,11 +7,13 @@ on:
 permissions:
   contents: read
   actions: read
+  checks: read
 
 concurrency:
   group: pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
+  # Keep this job ID and leave it unnamed. The required check is "containers / Native quality gate".
   containers:
     uses: ./.github/workflows/container.yml

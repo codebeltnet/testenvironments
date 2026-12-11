@@ -10,27 +10,50 @@ on:
 permissions:
   contents: read
   actions: read
+  checks: read
 
 jobs:
   plan:
+    name: Validate contracts and plan SDK image matrix
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     outputs:
       images: ${{ steps.plan.outputs.images }}
     steps:
-      - uses: codebeltnet/git-checkout@v1
+      - name: Checkout
+        uses: codebeltnet/git-checkout@v1
         with:
           ref: ${{ github.sha }}
-      - run: ./tests/BuildAndPublish.Tests.ps1
+
+      - name: Validate GitHub Actions workflow definitions
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL -o "$ARCHIVE" 'https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz'
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  '"$ARCHIVE" | sha256sum -c -
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+
+      - name: Validate image tag contracts
         shell: pwsh
-      - run: ./tests/ReleaseAssets.Tests.ps1
+        run: ./tests/BuildAndPublish.Tests.ps1
+
+      - name: Validate release asset reconstruction
         shell: pwsh
+        run: ./tests/ReleaseAssets.Tests.ps1
+
+      - name: Validate Job Summary reporting
+        shell: pwsh
+        run: ./tests/Reporting.Tests.ps1
+
       - id: plan
-        run: ./tools/Get-ImagePlan.ps1
+        name: Plan SDK image matrix from release versions
         shell: pwsh
+        run: ./tools/Get-ImagePlan.ps1
 
   native:
     needs: plan
-    name: ${{ matrix.image.variant }} on ${{ matrix.host.cpu }}
+    name: Native SDK ${{ matrix.image.variant }} (${{ matrix.host.cpu }})
     runs-on: ${{ matrix.host.runner }}
     timeout-minutes: 30
     strategy:
@@ -41,16 +64,18 @@ jobs:
           - {cpu: amd64, runner: ubuntu-26.04}
           - {cpu: arm64, runner: ubuntu-26.04-arm}
     steps:
-      - uses: codebeltnet/git-checkout@v1
+      - name: Checkout
+        uses: codebeltnet/git-checkout@v1
         with:
           ref: ${{ github.sha }}
+
       - id: retained
         if: inputs.retain && github.run_attempt != '1'
         name: Recover this run's previously verified native export
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT: native-${{ matrix.image.variant }}-${{ matrix.host.cpu }}
-          JOB_SUFFIX: ${{ matrix.image.variant }} on ${{ matrix.host.cpu }}
+          JOB_SUFFIX: Native SDK ${{ matrix.image.variant }} (${{ matrix.host.cpu }})
         run: |
           artifacts=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
           if jq -e --arg name "$ARTIFACT" 'any(.[].artifacts[]; .name == $name and (.expired | not))' <<< "$artifacts" >/dev/null; then
@@ -58,19 +83,23 @@ jobs:
           else
             jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100")
             if jq -e --arg job "$JOB_SUFFIX" 'any(.[].jobs[]; (.name | endswith($job)) and any(.steps[]?; .name == "Build and verify the exact native OCI export" and .conclusion == "success"))' <<< "$jobs" >/dev/null; then
-              echo 'A previously verified native export is unavailable. Refusing to rebuild it.' >&2
+              echo '::error title=Verified native export unavailable::A previously verified native export is unavailable. Refusing to rebuild it.'
               exit 1
             fi
           fi
+
       - name: Build and verify the exact native OCI export
         if: steps.retained.outputs.reuse != 'true'
         env:
+          VARIANT: ${{ matrix.image.variant }}
           CPU: ${{ matrix.host.cpu }}
           BUILD_ARGS: ${{ matrix.image.buildArgs }}
           VERSIONS: ${{ toJSON(matrix.image.versions) }}
         shell: pwsh
         run: |
+          trap { Write-Host "::error title=Native verification failed::$("$_" -replace '%', '%25' -replace '\r?\n', '%0A')"; break }
           Import-Module ./tools/Oci.psm1
+          Import-Module ./tools/Reporting.psm1
           if ((Invoke-Checked docker @('version', '--format', '{{.Server.Arch}}')) -cne $env:CPU) {
             throw "Expected a native $env:CPU Docker engine."
           }
@@ -78,11 +107,25 @@ jobs:
           $archive = Join-Path $PWD image.tar
           $image = 'runner-test:local'
           $revision = Invoke-Checked git @('rev-parse', 'HEAD')
+          $versions = ConvertFrom-Json $env:VERSIONS
           New-RunnerArchive $archive native $image "linux/$env:CPU" Dockerfile $env:BUILD_ARGS $revision "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
-          $report = Test-RunnerArchive $archive $image $env:CPU (ConvertFrom-Json $env:VERSIONS) $revision -RequireNative
-          "- linux/$env:CPU compressed layers: $($report.Images[$env:CPU].LayerBytes) bytes" >> $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@v7
+          $report = Test-RunnerArchive $archive $image $env:CPU $versions $revision -RequireNative
+          New-Item -ItemType Directory -Force records | Out-Null
+          Save-NativeRecord "records/$env:VARIANT-$env:CPU.native.json" $env:VARIANT $env:CPU $versions $revision $report
+
+      - name: Preserve native verification record
+        if: steps.retained.outputs.reuse != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-record-${{ matrix.image.variant }}-${{ matrix.host.cpu }}
+          path: records/*.native.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Preserve exact verified OCI export for release assembly
         if: inputs.retain && steps.retained.outputs.reuse != 'true'
+        uses: actions/upload-artifact@v7
         with:
           name: native-${{ matrix.image.variant }}-${{ matrix.host.cpu }}
           path: image.tar
@@ -95,8 +138,35 @@ jobs:
     if: always()
     needs: [plan, native]
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
-      - env:
+      - name: Checkout
+        if: ${{ !inputs.retain }}
+        continue-on-error: true
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Download native verification records
+        if: ${{ !inputs.retain }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: native-record-*
+          path: records
+          merge-multiple: true
+
+      - name: Write native verification summary
+        if: ${{ !inputs.retain }}
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: ./tools/Report.ps1 Native
+
+      - name: Require plan and every native verification to succeed
+        env:
           PLAN_RESULT: ${{ needs.plan.result }}
           MATRIX_RESULT: ${{ needs.native.result }}
         run: test "$PLAN_RESULT" = success && test "$MATRIX_RESULT" = success
