@@ -18,26 +18,27 @@ $results = $Needs | ConvertFrom-Json -AsHashtable
 $planJob = @{ Native = 'plan'; Release = 'release-source'; Deployment = 'resolve' }[$Kind]
 $planJson = $results[$planJob].outputs.images
 $plan = @(if ($planJson) { $planJson | ConvertFrom-Json })
-$diagnostics = if ($JobsPath) { @(Get-Content -LiteralPath $JobsPath -Raw | ConvertFrom-Json) }
+$jobs = if ($JobsPath) { @(Get-Content -LiteralPath $JobsPath -Raw | ConvertFrom-Json) }
 else {
-    try { @(Get-RunDiagnostics $env:GITHUB_REPOSITORY $env:GITHUB_RUN_ID) }
+    try { @(Get-RunJobs $env:GITHUB_REPOSITORY $env:GITHUB_RUN_ID) }
     catch {
-        Write-Warning "Job diagnostics are unavailable: $_"
+        # Without job results nothing can be correlated, so every matrix result is reported as unconfirmed.
+        Write-Warning "Job results are unavailable: $_"
         @([pscustomobject]@{ name = 'Job results could not be read'; messages = @("$_") })
     }
 }
 
 $lines = switch ($Kind) {
     'Native' {
-        Format-NativeReport -Plan $plan -Needs $results -NativeRecords (Read-RecordSet $RecordsDir '.native.json') -Revision $Revision -Diagnostics $diagnostics
+        Format-NativeReport -Plan $plan -Needs $results -Jobs $jobs -NativeRecords (Read-RecordSet $RecordsDir '.native.json') -Revision $Revision
     }
     'Release' {
-        Format-ReleaseReport -Plan $plan -Needs $results -NativeRecords (Read-RecordSet $RecordsDir '.native.json') `
-            -ReleaseRecords (Read-RecordSet $RecordsDir '.release.json') -Tag $Tag -Revision $Revision -Diagnostics $diagnostics
+        Format-ReleaseReport -Plan $plan -Needs $results -Jobs $jobs -NativeRecords (Read-RecordSet $RecordsDir '.native.json') `
+            -ReleaseRecords (Read-RecordSet $RecordsDir '.release.json') -Tag $Tag -Revision $Revision
     }
     'Deployment' {
-        Format-DeploymentReport -Plan $plan -Needs $results -Verifications (Read-RecordSet $RecordsDir '.verification.json') `
-            -Promotions (Read-RecordSet $RecordsDir '.promotion.json') -Tag $Tag -Revision $results['resolve'].outputs.revision -Diagnostics $diagnostics
+        Format-DeploymentReport -Plan $plan -Needs $results -Jobs $jobs -Verifications (Read-RecordSet $RecordsDir '.verification.json') `
+            -Promotions (Read-RecordSet $RecordsDir '.promotion.json') -Tag $Tag -Revision $results['resolve'].outputs.revision
     }
 }
 Write-StepSummary $lines $OutputPath
