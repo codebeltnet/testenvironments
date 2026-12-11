@@ -1,4 +1,4 @@
-name: Release flow
+name: Release Flow
 
 on:
   push:
@@ -6,6 +6,7 @@ on:
 
 permissions:
   actions: read
+  checks: read
   contents: read
 
 concurrency:
@@ -18,18 +19,30 @@ env:
 
 jobs:
   release-source:
+    name: Validate release tag and contracts
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     outputs:
       images: ${{ steps.plan.outputs.images }}
     steps:
-      - uses: codebeltnet/git-checkout@v1
+      - name: Checkout tagged commit
+        uses: codebeltnet/git-checkout@v1
         with:
           ref: ${{ github.sha }}
+
       - name: Require a stable product tag in main history
         run: |
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          git merge-base --is-ancestor HEAD origin/main
+          if ! [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error title=Invalid release tag::$RELEASE_TAG is not a stable vMAJOR.MINOR.PATCH product tag."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error title=Release source outside main::$RELEASE_TAG does not identify a commit in main history."
+            exit 1
+          fi
+
       - id: plan
+        name: Plan SDK image matrix from release versions
         shell: pwsh
         run: ./tools/Get-ImagePlan.ps1
 
@@ -40,6 +53,7 @@ jobs:
       retain: true
 
   assemble:
+    name: Assemble and verify OCI index (SDK ${{ matrix.image.variant }})
     needs: [release-source, containers]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -55,36 +69,55 @@ jobs:
     env:
       VARIANT: ${{ matrix.image.variant }}
     steps:
-      - uses: codebeltnet/git-checkout@v1
+      - name: Checkout tagged commit
+        uses: codebeltnet/git-checkout@v1
         with:
           ref: ${{ github.sha }}
+
       - id: retained
         if: github.run_attempt != '1'
         name: Reuse an already signed and packaged variant
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          artifacts=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
-          if jq -e --arg name "release-assets-$VARIANT" 'any(.[].artifacts[]; .name == $name and (.expired | not))' <<< "$artifacts" >/dev/null; then
-            echo 'reuse=true' >> "$GITHUB_OUTPUT"
-          fi
-      - uses: codebeltnet/install-dotnet@v3
+          # Packaging is deterministic and reads only retained native exports, so a variant that was never preserved is packaged again.
+          Import-Module ./tools/ReleaseAssets.psm1
+          $artifacts = (gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?per_page=100") -join "`n" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to list workflow artifacts.' }
+          if ((Get-RetainedAction $artifacts @() "release-assets-$env:VARIANT" '' '') -eq 'reuse') { 'reuse=true' >> $env:GITHUB_OUTPUT }
+
+      - name: Install .NET SDK
         if: steps.retained.outputs.reuse != 'true'
+        uses: codebeltnet/install-dotnet@v3
         with:
           versionPrecision: patch
-      - uses: actions/download-artifact@v8
+
+      - name: Download verified AMD64 OCI export and its verification record
         if: steps.retained.outputs.reuse != 'true'
+        uses: actions/download-artifact@v8
         with:
-          pattern: native-${{ matrix.image.variant }}-*
-          path: inputs
+          name: native-${{ matrix.image.variant }}-amd64
+          path: inputs/native-${{ matrix.image.variant }}-amd64
+
+      - name: Download verified ARM64 OCI export and its verification record
+        if: steps.retained.outputs.reuse != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: native-${{ matrix.image.variant }}-arm64
+          path: inputs/native-${{ matrix.image.variant }}-arm64
+
       - id: assemble
+        name: Assemble exact native-verified AMD64 and ARM64 OCI index
         if: steps.retained.outputs.reuse != 'true'
         shell: pwsh
         run: |
           ./tools/Release.ps1 Assemble -Variant $env:VARIANT
           $version = $env:RELEASE_TAG.Substring(1)
           "version=$version" >> $env:GITHUB_OUTPUT
+
       - id: verify
+        name: Verify assembled OCI archive with Codebelt verifier
         if: steps.retained.outputs.reuse != 'true'
         uses: codebeltnet/oci-artifact-verify@v1
         with:
@@ -92,7 +125,9 @@ jobs:
           checksum-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar.sha256
           version: ${{ steps.assemble.outputs.version }}
           revision: ${{ github.sha }}
+
       - id: attest
+        name: Sign OCI index provenance
         if: steps.retained.outputs.reuse != 'true'
         uses: actions/attest@v4
         with:
@@ -100,6 +135,7 @@ jobs:
           subject-digest: ${{ steps.verify.outputs.digest }}
           push-to-registry: false
           create-storage-record: false
+
       - name: Verify the originating workflow signature and package the archive
         if: steps.retained.outputs.reuse != 'true'
         shell: pwsh
@@ -108,8 +144,10 @@ jobs:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
           DIGEST: ${{ steps.verify.outputs.digest }}
         run: ./tools/Release.ps1 Pack -Variant $env:VARIANT -Bundle $env:BUNDLE -ExpectedDigest $env:DIGEST
-      - uses: actions/upload-artifact@v7
+
+      - name: Preserve packaged release assets
         if: steps.retained.outputs.reuse != 'true'
+        uses: actions/upload-artifact@v7
         with:
           name: release-assets-${{ matrix.image.variant }}
           path: assets/*
@@ -117,21 +155,38 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # A small copy for the release summary. The authoritative record travels inside the release assets.
+      - name: Publish release record for the summary
+        if: steps.retained.outputs.reuse != 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-record-${{ matrix.image.variant }}
+          path: assets/${{ matrix.image.variant }}.release.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
   draft:
+    name: Create draft release
     needs: assemble
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
       contents: write
     steps:
-      - uses: codebeltnet/git-checkout@v1
+      - name: Checkout tagged commit
+        uses: codebeltnet/git-checkout@v1
         with:
           ref: ${{ github.sha }}
-      - uses: actions/download-artifact@v8
+
+      - name: Download verified release assets
+        uses: actions/download-artifact@v8
         with:
           pattern: release-assets-*
           path: assets
           merge-multiple: true
+
       - name: Reconcile and verify draft release attachments
         shell: pwsh
         env:
@@ -139,17 +194,60 @@ jobs:
         run: ./tools/Release.ps1 Draft
 
   cleanup:
+    name: Remove transient workflow artifacts
     needs: draft
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
       actions: write
       contents: read
     steps:
-      - uses: codebeltnet/git-checkout@v1
+      - name: Checkout tagged commit
+        uses: codebeltnet/git-checkout@v1
         with:
           ref: ${{ github.sha }}
-      - name: Remove transient artifacts after durable verification
+
+      - name: Remove transient OCI exports and release assets after durable verification
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./tools/Release.ps1 Cleanup
+
+  report:
+    name: Report release outcome
+    if: always()
+    needs: [release-source, containers, assemble, draft, cleanup]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - name: Checkout tagged commit
+        uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Download native verification records
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: native-record-*
+          path: records
+          merge-multiple: true
+
+      - name: Download release records
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-record-*
+          path: records
+          merge-multiple: true
+
+      - name: Write release summary from verified records
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: ./tools/Report.ps1 Release

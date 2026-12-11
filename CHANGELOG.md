@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.0.1] - TBD
+
+This is a patch release with no breaking changes: it aligns the CI/CD presentation with established Codebelt conventions, adding GitHub Actions Job Summaries, pre-approval deployment verification, native verification record binding and workflow validation while keeping image content, tags and build-once release guarantees unchanged.
+
+### Added
+
+- GitHub Actions Job Summaries for the PR, release and deployment workflows. They are generated from native verification, release, verification and promotion records and cover SDK versions, native AMD64 and ARM64 results, compressed image sizes, OCI archive sizes, index digests, integrity, provenance, Docker Hub tags and anonymous consumption,
+- Diagnostics and recovery guidance in the summaries for failed and partially completed runs,
+- Native verification records that bind each platform of an assembled release index to its native workload verification,
+- A deployment verification job that runs before Production approval. Promotion still verifies the release assets again on its own,
+- GitHub Actions workflow validation with actionlint in the native quality gate's planning job,
+- Regression tests for verifier digest binding, native record binding, rerun reuse and refusal, and summary accuracy when evidence is stale or incomplete.
+
+### Changed
+
+- Workflow, job and step names now follow Codebelt conventions. Matrix jobs show only the SDK variant and architecture. The required check name `containers / Native quality gate` is unchanged,
+- Workflows are renamed `PR Flow`, `Release Flow` and `Deploy Docker Hub images`,
+- Each native OCI export is retained together with its verification record as one artifact. A rerun reuses both or, if the verified export was never preserved, refuses to rebuild it,
+- Release assembly downloads exactly the two native exports of its variant,
+- `README.md` and `AGENTS.md` updated for pre-approval deployment verification, Job Summaries and Codebelt CI/CD conventions.
+
+### Fixed
+
+- A failed upload of a summary record can no longer fail verification or leave a verified native export unrecoverable.
+
 ## [1.0.0] - 2026-12-11
 
 This is the first versioned release of the Ubuntu 26.04 .NET test runner from a public repository with CI/CD, following earlier images that were maintained locally and published to Docker Hub without a release process. The version transition is `initial` because this repository has no earlier version tag, and the release does not document breaking changes against those earlier images. It adds exact SDK selection for Linux AMD64 and ARM64, native verification, verified OCI index promotion and Docker Hub deployment.
@@ -21,4 +46,5 @@ This is the first versioned release of the Ubuntu 26.04 .NET test runner from a 
 - README covering the published images, SDK tag matrix, local builds, NuGet configuration, Visual Studio remote testing and the release process,
 - MIT license.
 
+[1.0.1]: https://github.com/codebeltnet/testenvironments/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/codebeltnet/testenvironments/releases/tag/v1.0.0

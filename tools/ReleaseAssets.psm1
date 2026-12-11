@@ -59,4 +59,40 @@ function Restore-ArchiveParts($Record, $Source, $Archive) {
     Assert-AssetRecord (Get-AssetRecord $Archive) $Record.archive
 }
 
-Export-ModuleMember -Function Get-AssetRecord, Save-ArchiveParts, Assert-AssetRecord, Restore-ArchiveParts
+function Assert-VerifierDigest([string]$Expected, [string]$Verified) {
+    if ($Verified -cnotmatch '^sha256:[0-9a-f]{64}$' -or $Verified -cne $Expected) {
+        throw "OCI verifier digest '$Verified' does not match the expected digest '$Expected'."
+    }
+}
+
+function Get-NativePlatforms($Report, [string]$Inputs, [string]$Variant, [string]$Revision, [string]$RunId) {
+    # Each native export travels with the record its verification job wrote. Bind both to the assembled index.
+    foreach ($cpu in 'amd64', 'arm64') {
+        $path = Join-Path $Inputs "native-$Variant-$cpu/records/$Variant-$cpu.native.json"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "linux/$cpu of $Variant has no native verification record." }
+        $native = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $image = $Report.Images[$cpu]
+        if ($native.nativeVerified -ne $true -or $native.variant -cne $Variant -or $native.platform -cne "linux/$cpu" -or
+            $native.revision -cne $Revision -or "$($native.runId)" -cne $RunId -or -not $image -or $native.manifestDigest -cne $image.Digest) {
+            throw "linux/$cpu of $Variant does not match its native verification record."
+        }
+        [ordered]@{ platform = "linux/$cpu"; manifestDigest = $image.Digest; layerBytes = [long]$image.LayerBytes; nativeVerified = $true }
+    }
+}
+
+function Test-JobName([string]$Name, [string]$Job) {
+    $Name -ceq $Job -or $Name.EndsWith(" / $Job", [StringComparison]::Ordinal)
+}
+
+function Get-RetainedAction($Artifacts, $Jobs, [string]$Artifact, [string]$Job, [string]$Step) {
+    # Decide how a rerun treats a verified output: reuse it, build it for the first time, or refuse to rebuild it.
+    # Artifacts and Jobs are the pages returned by 'gh api --paginate --slurp'.
+    $retained = @($Artifacts | ForEach-Object { $_.artifacts } | Where-Object { $_.name -ceq $Artifact -and -not $_.expired })
+    if ($retained) { return 'reuse' }
+    $verified = @($Jobs | ForEach-Object { $_.jobs } | Where-Object {
+            (Test-JobName $_.name $Job) -and @($_.steps | Where-Object { $_.name -ceq $Step -and $_.conclusion -eq 'success' })
+        })
+    if ($verified) { 'refuse' } else { 'build' }
+}
+
+Export-ModuleMember -Function Get-AssetRecord, Save-ArchiveParts, Assert-AssetRecord, Restore-ArchiveParts, Assert-VerifierDigest, Get-NativePlatforms, Test-JobName, Get-RetainedAction
