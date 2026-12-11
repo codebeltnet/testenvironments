@@ -12,6 +12,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Surface the reason as an annotation so the workflow's Job Summary can report it.
+trap { Write-Host "::error title=Release $Command failed::$("$_" -replace '%', '%25' -replace '\r?\n', '%0A')"; break }
 Import-Module "$PSScriptRoot/Oci.psm1"
 Import-Module "$PSScriptRoot/ReleaseAssets.psm1"
 $repository = $env:GITHUB_REPOSITORY
@@ -67,7 +69,8 @@ function Read-Record($Path, $Image) {
     if ($record.tag -cne $Tag -or $record.revision -cne $Revision -or $record.variant -cne $Image.variant -or
         $record.runId -notmatch '^[1-9][0-9]*$' -or $record.indexDigest -cnotmatch '^sha256:[0-9a-f]{64}$' -or
         $record.archive.name -cne $name -or $record.bundle.name -cne "$($Image.variant).provenance.jsonl" -or
-        -not $record.parts -or ($record.tags -join ',') -cne ($Image.tags -join ',')) {
+        -not $record.parts -or ($record.tags -join ',') -cne ($Image.tags -join ',') -or
+        ($record.platforms -and ($record.platforms.platform -join ',') -cne 'linux/amd64,linux/arm64')) {
         throw "Invalid release record for $($Image.variant)."
     }
     for ($i = 0; $i -lt $record.parts.Count; $i++) {
@@ -93,6 +96,18 @@ function Confirm-Provenance($Report, $Attestation, $OriginRun) {
     throw "Signed release provenance did not bind $($Report.Digest) to release run $OriginRun."
 }
 
+function Get-NativePlatforms($Report) {
+    # Bind each platform of the assembled index to the record its native verification job wrote.
+    foreach ($cpu in 'amd64', 'arm64') {
+        $native = Get-Content -LiteralPath "records/$Variant-$cpu.native.json" -Raw | ConvertFrom-Json
+        $image = $Report.Images[$cpu]
+        if ($native.nativeVerified -ne $true -or $native.revision -cne $Revision -or $native.manifestDigest -cne $image.Digest) {
+            throw "linux/$cpu of $Variant does not match its native verification record."
+        }
+        [ordered]@{ platform = "linux/$cpu"; manifestDigest = $image.Digest; layerBytes = [long]$image.LayerBytes; nativeVerified = $true }
+    }
+}
+
 function Save-ReleaseAsset($Name, $Path) {
     Invoke-Checked gh @('release', 'download', $Tag, '--repo', $repository, '--pattern', $Name, '--output', $Path, '--clobber')
 }
@@ -115,10 +130,13 @@ switch ($Command) {
         if (-not $image) { throw "Unknown release variant '$Variant'." }
         New-Item -ItemType Directory -Force $assets | Out-Null
         Copy-Item -LiteralPath $Bundle -Destination "$assets/$bundleName"
+        $platforms = @(Get-NativePlatforms $report)
+        # Integrity and provenance are recorded as verified only after the checks above have passed.
         $record = [ordered]@{
             tag = $Tag; revision = $Revision; variant = $Variant; tags = $image.tags; runId = $RunId
             indexDigest = $report.Digest; archive = Get-AssetRecord $archive
             bundle = Get-AssetRecord "$assets/$bundleName"; parts = @(Save-ArchiveParts $archive $assets)
+            versions = @($image.versions); platforms = $platforms; integrityVerified = $true; provenanceVerified = $true
         }
         $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$assets/$recordName"
     }
@@ -209,6 +227,15 @@ switch ($Command) {
         if ($report.Digest -cne $record.indexDigest) { throw 'Restored OCI index digest differs from the release record.' }
         Confirm-Provenance $report "$assets/$bundleName" $record.runId
         "$($record.archive.digest.Substring(7))  $([IO.Path]::GetFileName($archive))" | Set-Content -LiteralPath "$archive.sha256"
+        [ordered]@{
+            variant = $Variant; tag = $Tag; revision = $Revision; releaseRunId = $record.runId; indexDigest = $report.Digest
+            versions = @($image.versions); archive = $record.archive; parts = @($record.parts).Count
+            platforms = @(foreach ($cpu in 'amd64', 'arm64') {
+                    [ordered]@{ platform = "linux/$cpu"; manifestDigest = $report.Images[$cpu].Digest; layerBytes = [long]$report.Images[$cpu].LayerBytes
+                        nativeVerified = ($record.platforms | Where-Object platform -CEQ "linux/$cpu").nativeVerified -eq $true }
+                })
+            integrityVerified = $true; provenanceVerified = $true
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "out/$Variant.verification.json"
         Write-OutputValue 'digest' $report.Digest
     }
     'Promote' {
@@ -228,10 +255,14 @@ switch ($Command) {
             Invoke-Checked skopeo @('--override-arch', $cpu, 'copy', '--src-no-creds',
                 "docker://$registry@$ExpectedDigest", "dir:$env:RUNNER_TEMP/public-$cpu")
         }
+        [ordered]@{
+            variant = $Variant; repository = $registry; indexDigest = $ExpectedDigest; tags = @($image.tags)
+            anonymousTags = @($image.tags); anonymousPlatforms = @('linux/amd64', 'linux/arm64')
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "out/$Variant.promotion.json"
     }
     'Cleanup' {
         foreach ($page in (Get-GitHubJson @('api', '--paginate', '--slurp', "repos/$repository/actions/runs/$RunId/artifacts?per_page=100"))) {
-            foreach ($artifact in $page.artifacts | Where-Object name -Match '^(native-|release-assets-)') {
+            foreach ($artifact in $page.artifacts | Where-Object name -Match '^(native-(?!record-)|release-assets-)') {
                 Invoke-Checked gh @('api', '--method', 'DELETE', "repos/$repository/actions/artifacts/$($artifact.id)")
             }
         }
