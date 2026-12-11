@@ -24,6 +24,9 @@ jobs:
   resolve:
     if: github.repository == 'codebeltnet/testenvironments' && ((github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      contents: read
     outputs:
       images: ${{ steps.resolve.outputs.images }}
       revision: ${{ steps.resolve.outputs.revision }}
@@ -45,6 +48,9 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     environment: Production
+    permissions:
+      attestations: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
