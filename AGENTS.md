@@ -6,3 +6,4 @@
 - Verify real workloads on both native architectures. Describe emulation separately.
 - Build once for release and promote the verified OCI indexes by digest after approval.
 - Keep customer package feeds, credentials and trust material external to the build.
+- CI/CD implementations must follow established Codebelt workflow naming, job naming, operational reporting and GitHub Actions Job Summary conventions. Inspect existing Codebelt implementations before introducing new patterns. Prefer reuse and consistency over repository-specific alternatives.
