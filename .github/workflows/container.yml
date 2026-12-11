@@ -1,0 +1,102 @@
+name: Container validation
+
+on:
+  workflow_call:
+    inputs:
+      retain:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ github.sha }}
+      - run: ./tests/BuildAndPublish.Tests.ps1
+        shell: pwsh
+      - run: ./tests/ReleaseAssets.Tests.ps1
+        shell: pwsh
+      - id: plan
+        run: ./tools/Get-ImagePlan.ps1
+        shell: pwsh
+
+  native:
+    needs: plan
+    name: ${{ matrix.image.variant }} on ${{ matrix.host.cpu }}
+    runs-on: ${{ matrix.host.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+        host:
+          - {cpu: amd64, runner: ubuntu-26.04}
+          - {cpu: arm64, runner: ubuntu-26.04-arm}
+    steps:
+      - uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ github.sha }}
+      - id: retained
+        if: inputs.retain && github.run_attempt != '1'
+        name: Recover this run's previously verified native export
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: native-${{ matrix.image.variant }}-${{ matrix.host.cpu }}
+          JOB_SUFFIX: ${{ matrix.image.variant }} on ${{ matrix.host.cpu }}
+        run: |
+          artifacts=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
+          if jq -e --arg name "$ARTIFACT" 'any(.[].artifacts[]; .name == $name and (.expired | not))' <<< "$artifacts" >/dev/null; then
+            echo 'reuse=true' >> "$GITHUB_OUTPUT"
+          else
+            jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100")
+            if jq -e --arg job "$JOB_SUFFIX" 'any(.[].jobs[]; (.name | endswith($job)) and any(.steps[]?; .name == "Build and verify the exact native OCI export" and .conclusion == "success"))' <<< "$jobs" >/dev/null; then
+              echo 'A previously verified native export is unavailable. Refusing to rebuild it.' >&2
+              exit 1
+            fi
+          fi
+      - name: Build and verify the exact native OCI export
+        if: steps.retained.outputs.reuse != 'true'
+        env:
+          CPU: ${{ matrix.host.cpu }}
+          BUILD_ARGS: ${{ matrix.image.buildArgs }}
+          VERSIONS: ${{ toJSON(matrix.image.versions) }}
+        shell: pwsh
+        run: |
+          Import-Module ./tools/Oci.psm1
+          if ((Invoke-Checked docker @('version', '--format', '{{.Server.Arch}}')) -cne $env:CPU) {
+            throw "Expected a native $env:CPU Docker engine."
+          }
+          New-RunnerBuilder native
+          $archive = Join-Path $PWD image.tar
+          $image = 'runner-test:local'
+          $revision = Invoke-Checked git @('rev-parse', 'HEAD')
+          New-RunnerArchive $archive native $image "linux/$env:CPU" Dockerfile $env:BUILD_ARGS $revision "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $report = Test-RunnerArchive $archive $image $env:CPU (ConvertFrom-Json $env:VERSIONS) $revision -RequireNative
+          "- linux/$env:CPU compressed layers: $($report.Images[$env:CPU].LayerBytes) bytes" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
+        if: inputs.retain && steps.retained.outputs.reuse != 'true'
+        with:
+          name: native-${{ matrix.image.variant }}-${{ matrix.host.cpu }}
+          path: image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  quality:
+    name: Native quality gate
+    if: always()
+    needs: [plan, native]
+    runs-on: ubuntu-26.04
+    steps:
+      - env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          MATRIX_RESULT: ${{ needs.native.result }}
+        run: test "$PLAN_RESULT" = success && test "$MATRIX_RESULT" = success

@@ -1,0 +1,99 @@
+name: Deploy to Docker Hub
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to recover using its verified release assets
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-hub-production
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  resolve:
+    if: github.repository == 'codebeltnet/testenvironments' && ((github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      images: ${{ steps.resolve.outputs.images }}
+      revision: ${{ steps.resolve.outputs.revision }}
+      version: ${{ steps.resolve.outputs.version }}
+      deployment-sha: ${{ steps.resolve.outputs.deployment-sha }}
+    steps:
+      - uses: codebeltnet/git-checkout@v1
+        with:
+          ref: main
+      - id: resolve
+        name: Resolve approved immutable release and verify attachment inventory
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/Release.ps1 Resolve
+
+  promote:
+    needs: resolve
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    environment: Production
+    permissions:
+      attestations: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.resolve.outputs.images) }}
+    env:
+      VARIANT: ${{ matrix.image.variant }}
+      RELEASE_REVISION: ${{ needs.resolve.outputs.revision }}
+    steps:
+      - uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ needs.resolve.outputs.deployment-sha }}
+      - uses: codebeltnet/install-dotnet@v3
+        with:
+          versionPrecision: patch
+      - name: Reconstruct and verify the exact release archive and originating signature
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/Release.ps1 Restore -Variant $env:VARIANT
+      - id: verify
+        uses: codebeltnet/oci-artifact-verify@v1
+        with:
+          archive-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar
+          checksum-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar.sha256
+          version: ${{ needs.resolve.outputs.version }}
+          revision: ${{ needs.resolve.outputs.revision }}
+      - name: Install OCI transfer tooling
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Promote the verified index and check anonymous consumption
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DIGEST: ${{ steps.verify.outputs.digest }}
+        run: |
+          $env:REGISTRY_AUTH_FILE = Join-Path $env:RUNNER_TEMP 'docker-hub-auth.json'
+          try {
+            $env:DOCKERHUB_TOKEN | skopeo login --username $env:DOCKERHUB_USERNAME --password-stdin docker.io
+            if ($LASTEXITCODE -ne 0) { throw 'Docker Hub authentication failed.' }
+            Remove-Item Env:DOCKERHUB_TOKEN, Env:DOCKERHUB_USERNAME
+            ./tools/Release.ps1 Promote -Variant $env:VARIANT -ExpectedDigest $env:DIGEST
+          }
+          finally {
+            Remove-Item -LiteralPath $env:REGISTRY_AUTH_FILE -ErrorAction SilentlyContinue
+          }
