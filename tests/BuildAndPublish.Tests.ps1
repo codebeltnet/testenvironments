@@ -31,6 +31,7 @@ Assert-Equal $custom.ImageName 'test'
 Assert-Equal $custom.Repository 'registry.example/namespace'
 Assert-Equal $custom.Dockerfile './Other.Dockerfile'
 
+$previousExitCode = $global:LASTEXITCODE
 function global:docker {
     if ($args[0] -ne 'buildx' -or ($args -notcontains 'linux/amd64,linux/arm64')) {
         throw 'Unexpected Docker command in failed-build test.'
@@ -46,4 +47,5 @@ catch {
 }
 finally {
     Remove-Item Function:\docker
+    $global:LASTEXITCODE = $previousExitCode
 }
