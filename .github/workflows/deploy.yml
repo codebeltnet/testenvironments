@@ -83,15 +83,15 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
-          DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           DIGEST: ${{ steps.verify.outputs.digest }}
         run: |
           $env:REGISTRY_AUTH_FILE = Join-Path $env:RUNNER_TEMP 'docker-hub-auth.json'
           try {
-            $env:DOCKER_HUB_TOKEN | skopeo login --username $env:DOCKER_HUB_USERNAME --password-stdin docker.io
+            $env:DOCKERHUB_TOKEN | skopeo login --username $env:DOCKERHUB_USERNAME --password-stdin docker.io
             if ($LASTEXITCODE -ne 0) { throw 'Docker Hub authentication failed.' }
-            Remove-Item Env:DOCKER_HUB_TOKEN, Env:DOCKER_HUB_USERNAME
+            Remove-Item Env:DOCKERHUB_TOKEN, Env:DOCKERHUB_USERNAME
             ./tools/Release.ps1 Promote -Variant $env:VARIANT -ExpectedDigest $env:DIGEST
           }
           finally {
