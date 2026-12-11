@@ -118,29 +118,40 @@ function BuildAndPublish {
     $targetImage = '{0}{1}:{2}' -f $registryPrefix, $ImageName, $publishTags
 
     if ($PSCmdlet.ShouldProcess($targetImage, 'Build and push Docker image')) {
-        # The shared helper builds a single platform and pushes before functional tests.
-        $candidate = "testenvironments-candidate:$([guid]::NewGuid().ToString('N'))"
+        $ErrorActionPreference = 'Stop'
+        $destination = "$registryPrefix$ImageName"
+        if ($destination -match '^(?:(?:docker\.io|index\.docker\.io|registry-1\.docker\.io)(?::443)?/)?codebeltnet/ubuntu-testrunner$') {
+            throw 'The Codebelt production repository is published through the approved GitHub Release workflow. Supply a development repository.'
+        }
+        Import-Module "$PSScriptRoot/tools/Oci.psm1"
+        $builder = "testenvironments-$([guid]::NewGuid().ToString('N'))"
+        $candidate = "${builder}:candidate"
+        $workspace = Join-Path ([IO.Path]::GetTempPath()) $builder
+        $archive = Join-Path $workspace 'image.tar'
         $recipe = if ($Dockerfile -eq '.\Dockerfile') { 'Dockerfile' } else { $Dockerfile }
-        $arguments = @('buildx', 'build', '--platform', ($platforms -join ','),
-            '--file', $recipe, '--build-arg', $buildArgs,
-            '--tag', $candidate, '--output', 'type=docker,oci-mediatypes=true')
-        & docker @arguments .
-        if ($LASTEXITCODE -ne 0) { throw "Docker Buildx failed with exit code $LASTEXITCODE." }
-
+        $revision = Invoke-Checked git @('-C', $PSScriptRoot, 'rev-parse', 'HEAD')
+        New-Item -ItemType Directory -Path $workspace | Out-Null
         try {
-            foreach ($platform in $platforms) {
-                & "$PSScriptRoot/tests/Test-Image.ps1" -Image $candidate -Architecture ($platform.Split('/')[1]) -SdkVersion $resolvedVersions.FullVersion
+            New-RunnerBuilder $builder | Out-Host
+            New-RunnerArchive $archive $builder $candidate $platforms $recipe $buildArgs $revision
+            $report = Test-RunnerArchive $archive $candidate @('amd64', 'arm64') $resolvedVersions.FullVersion $revision
+            if ($destination -match '^(localhost|127\.0\.0\.1):\d+/') {
+                Publish-RunnerAliases -Archive $archive -Reference candidate -Repository $destination -Tags $tags -Digest $report.Digest -Loopback
             }
-            foreach ($tag in $tags) {
-                $destination = "${registryPrefix}${ImageName}:$tag"
-                & docker tag $candidate $destination
-                if ($LASTEXITCODE -ne 0) { throw "Could not tag $destination." }
-                & docker push $destination
-                if ($LASTEXITCODE -ne 0) { throw "Could not push $destination." }
+            else {
+                foreach ($tag in $tags) {
+                    $alias = "${destination}:$tag"
+                    Invoke-Checked docker @('tag', $candidate, $alias)
+                    Invoke-Checked docker @('push', $alias) | Out-Host
+                    $digest = Invoke-Checked docker @('buildx', 'imagetools', 'inspect', '--format', '{{.Manifest.Digest}}', $alias)
+                    if ($digest -cne $report.Digest) { throw "Registry alias $alias resolved to $digest, expected $($report.Digest)." }
+                }
             }
         }
         finally {
-            & docker image rm $candidate | Out-Null
+            & docker image rm $candidate 2>$null | Out-Null
+            & docker buildx rm $builder 2>$null | Out-Null
+            Remove-Item -LiteralPath $workspace -Recurse -Force
         }
     }
 

@@ -31,15 +31,27 @@ Assert-Equal $custom.ImageName 'test'
 Assert-Equal $custom.Repository 'registry.example/namespace'
 Assert-Equal $custom.Dockerfile './Other.Dockerfile'
 
+try {
+    BuildAndPublish 11.0.100 -Repository index.docker.io/codebeltnet/ -Confirm:$false
+    throw 'Expected a direct production destination to be rejected.'
+}
+catch {
+    if ($_ -notlike '*approved GitHub Release workflow*') { throw }
+}
+
 $previousExitCode = $global:LASTEXITCODE
 function global:docker {
-    if ($args[0] -ne 'buildx' -or ($args -notcontains 'linux/amd64,linux/arm64')) {
-        throw 'Unexpected Docker command in failed-build test.'
+    if (($args[0] -eq 'buildx' -and $args[1] -in @('create', 'rm')) -or ($args[0] -eq 'image' -and $args[1] -eq 'rm')) {
+        $global:LASTEXITCODE = 0
+        return
+    }
+    if ($args[0] -ne 'buildx' -or $args[1] -ne 'build' -or $args -notcontains 'linux/amd64,linux/arm64') {
+        throw "Unexpected Docker command in failed-build test: $($args -join ' ')."
     }
     $global:LASTEXITCODE = 42
 }
 try {
-    BuildAndPublish 11.0.100 -Confirm:$false
+    BuildAndPublish 11.0.100 -Repository localhost:5000 -Confirm:$false
     throw 'Expected a failed build to prevent publication.'
 }
 catch {

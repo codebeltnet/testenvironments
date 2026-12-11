@@ -5,18 +5,14 @@ trap 'echo "Functional verification failed at line $LINENO." >&2' ERR
 arch=$1
 shift
 case "$arch" in
-    amd64) [[ $(uname -m) == x86_64 ]]; export FIXTURE_ARCH=x64; machine=3e00 ;;
-    arm64) [[ $(uname -m) == aarch64 ]]; export FIXTURE_ARCH=arm64; machine=b700 ;;
+    amd64) [[ $(uname -m) == x86_64 ]]; export FIXTURE_ARCH=x64 ;;
+    arm64) [[ $(uname -m) == aarch64 ]]; export FIXTURE_ARCH=arm64 ;;
     *) exit 1 ;;
 esac
 [[ $(id -u) != 0 && ! -w $DOTNET_ROOT ]]
 [[ -z $(ls -A "$NUGET_PACKAGES") ]]
 [[ $(dotnet --list-sdks | cut -d ' ' -f 1 | sort) == "$(printf '%s\n' "$@" | sort)" ]]
 dotnet --list-runtimes
-test ! -e /vsdbg/vsdbg
-install-vsdbg "$HOME/vsdbg"
-test -x "$HOME/vsdbg/vsdbg"
-[[ $(od -An -tx1 -j18 -N2 "$HOME/vsdbg/vsdbg" | tr -d ' \n') == "$machine" ]]
 test ! -w "$HOME/.nuget/NuGet/NuGet.Config"
 
 verify_sdk() (

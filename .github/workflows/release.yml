@@ -5,24 +5,33 @@ on:
     tags: ['v*']
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+  RELEASE_REVISION: ${{ github.sha }}
+
 jobs:
   release-source:
     runs-on: ubuntu-26.04
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: codebeltnet/git-checkout@v1
         with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Require a product version in main history
+          ref: ${{ github.sha }}
+      - name: Require a stable product tag in main history
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           git merge-base --is-ancestor HEAD origin/main
+      - id: plan
+        shell: pwsh
+        run: ./tools/Get-ImagePlan.ps1
 
   containers:
     needs: release-source
@@ -30,22 +39,117 @@ jobs:
     with:
       retain: true
 
-  draft:
-    needs: containers
+  assemble:
+    needs: [release-source, containers]
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.release-source.outputs.images) }}
+    env:
+      VARIANT: ${{ matrix.image.variant }}
+    steps:
+      - uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ github.sha }}
+      - id: retained
+        if: github.run_attempt != '1'
+        name: Reuse an already signed and packaged variant
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifacts=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
+          if jq -e --arg name "release-assets-$VARIANT" 'any(.[].artifacts[]; .name == $name and (.expired | not))' <<< "$artifacts" >/dev/null; then
+            echo 'reuse=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: codebeltnet/install-dotnet@v3
+        if: steps.retained.outputs.reuse != 'true'
+        with:
+          versionPrecision: patch
+      - uses: actions/download-artifact@v8
+        if: steps.retained.outputs.reuse != 'true'
+        with:
+          pattern: native-${{ matrix.image.variant }}-*
+          path: inputs
+      - id: assemble
+        if: steps.retained.outputs.reuse != 'true'
+        shell: pwsh
+        run: |
+          ./tools/Release.ps1 Assemble -Variant $env:VARIANT
+          $version = $env:RELEASE_TAG.Substring(1)
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - id: verify
+        if: steps.retained.outputs.reuse != 'true'
+        uses: codebeltnet/oci-artifact-verify@v1
+        with:
+          archive-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar
+          checksum-path: ${{ github.workspace }}/out/${{ matrix.image.variant }}.oci.tar.sha256
+          version: ${{ steps.assemble.outputs.version }}
+          revision: ${{ github.sha }}
+      - id: attest
+        if: steps.retained.outputs.reuse != 'true'
+        uses: actions/attest@v4
+        with:
+          subject-name: docker.io/codebeltnet/ubuntu-testrunner
+          subject-digest: ${{ steps.verify.outputs.digest }}
+          push-to-registry: false
+          create-storage-record: false
+      - name: Verify the originating workflow signature and package the archive
+        if: steps.retained.outputs.reuse != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          DIGEST: ${{ steps.verify.outputs.digest }}
+        run: ./tools/Release.ps1 Pack -Variant $env:VARIANT -Bundle $env:BUNDLE -ExpectedDigest $env:DIGEST
+      - uses: actions/upload-artifact@v7
+        if: steps.retained.outputs.reuse != 'true'
+        with:
+          name: release-assets-${{ matrix.image.variant }}
+          path: assets/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    needs: assemble
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: codebeltnet/git-checkout@v1
         with:
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v8
         with:
-          pattern: native-*
-          path: inputs
-      - run: bash tools/release.sh prepare
-      - name: Create a draft with the verified OCI artifacts
+          pattern: release-assets-*
+          path: assets
+          merge-multiple: true
+      - name: Reconcile and verify draft release attachments
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" assets/* --draft --verify-tag --generate-notes
+        run: ./tools/Release.ps1 Draft
+
+  cleanup:
+    needs: draft
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: codebeltnet/git-checkout@v1
+        with:
+          ref: ${{ github.sha }}
+      - name: Remove transient artifacts after durable verification
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/Release.ps1 Cleanup

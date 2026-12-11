@@ -1,5 +1,5 @@
 [
-  { "variant": "10", "versions": ["10.0.405"], "publish": true },
-  { "variant": "11", "versions": ["11.0.101"], "publish": true },
-  { "variant": "10-11", "versions": ["10.0.405", "11.0.101"], "publish": true }
+  { "variant": "10", "versions": ["10.0.405"] },
+  { "variant": "11", "versions": ["11.0.101"] },
+  { "variant": "10-11", "versions": ["10.0.405", "11.0.101"] }
 ]

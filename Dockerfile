@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-resolute AS tools
 
 RUN apt-get update \
@@ -48,8 +48,19 @@ ENV DOTNET_ROOT=/usr/share/dotnet \
     NUGET_XMLDOC_MODE=skip
 
 COPY --from=sdk /usr/share/dotnet /usr/share/dotnet
-COPY --chmod=755 tools/install-vsdbg.sh /usr/local/bin/install-vsdbg
-RUN ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet \
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+        amd64) debugger_rid=linux-x64 ;; \
+        arm64) debugger_rid=linux-arm64 ;; \
+        *) exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' https://aka.ms/getvsdbgsh -o /tmp/getvsdbg.sh; \
+    sh /tmp/getvsdbg.sh -v latest -r "$debugger_rid" -l /vsdbg; \
+    rm /tmp/getvsdbg.sh; \
+    test -x /vsdbg/vsdbg; \
+    test -s /vsdbg/license.txt; \
+    ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet \
     && ln -s /usr/share/dotnet/dnx /usr/bin/dnx \
     && ln -s /usr/share/dotnet /usr/local/.dotnet_install \
     && install -d -o app -g app /work

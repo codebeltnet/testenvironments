@@ -13,6 +13,15 @@ if ($Architecture -ne $serverArchitecture) {
     Write-Host "Running $Architecture on $serverArchitecture using emulation."
 }
 
+$machine = if ($Architecture -eq 'amd64') { '3e00' } else { 'b700' }
+& docker run --rm --network none --platform "linux/$Architecture" --user app $Image bash -e -o pipefail -c '
+    test -x /vsdbg/vsdbg
+    test -s /vsdbg/license.txt
+    test "$(od -An -tx1 -j18 -N2 /vsdbg/vsdbg | tr -d "[:space:]")" = "$1"
+    /vsdbg/vsdbg --help | grep -- --interpreter=vscode >/dev/null
+' bash $machine
+if ($LASTEXITCODE -ne 0) { throw "Offline debugger verification failed for $Image ($Architecture)." }
+
 $temp = Get-Item -LiteralPath ([System.IO.Path]::GetTempPath())
 $work = New-Item -ItemType Directory -Path (Join-Path $temp.FullName "testenvironments-$([guid]::NewGuid())")
 if ($work.Parent.FullName -ne [System.IO.Path]::TrimEndingDirectorySeparator($temp.FullName)) {

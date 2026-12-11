@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   plan:
@@ -16,10 +17,12 @@ jobs:
     outputs:
       images: ${{ steps.plan.outputs.images }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: codebeltnet/git-checkout@v1
         with:
-          persist-credentials: false
+          ref: ${{ github.sha }}
       - run: ./tests/BuildAndPublish.Tests.ps1
+        shell: pwsh
+      - run: ./tests/ReleaseAssets.Tests.ps1
         shell: pwsh
       - id: plan
         run: ./tools/Get-ImagePlan.ps1
@@ -38,51 +41,54 @@ jobs:
           - {cpu: amd64, runner: ubuntu-26.04}
           - {cpu: arm64, runner: ubuntu-26.04-arm}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: codebeltnet/git-checkout@v1
         with:
-          persist-credentials: false
-      - name: Prepare OCI tooling
+          ref: ${{ github.sha }}
+      - id: retained
+        if: inputs.retain && github.run_attempt != '1'
+        name: Recover this run's previously verified native export
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: native-${{ matrix.image.variant }}-${{ matrix.host.cpu }}
+          JOB_SUFFIX: ${{ matrix.image.variant }} on ${{ matrix.host.cpu }}
         run: |
-          docker version
-          docker buildx version
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends skopeo
-          skopeo --version
-          docker buildx create --use --driver docker-container \
-            --driver-opt image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
-      - name: Build once and load the candidate from its OCI export
+          artifacts=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
+          if jq -e --arg name "$ARTIFACT" 'any(.[].artifacts[]; .name == $name and (.expired | not))' <<< "$artifacts" >/dev/null; then
+            echo 'reuse=true' >> "$GITHUB_OUTPUT"
+          else
+            jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100")
+            if jq -e --arg job "$JOB_SUFFIX" 'any(.[].jobs[]; (.name | endswith($job)) and any(.steps[]?; .name == "Build and verify the exact native OCI export" and .conclusion == "success"))' <<< "$jobs" >/dev/null; then
+              echo 'A previously verified native export is unavailable. Refusing to rebuild it.' >&2
+              exit 1
+            fi
+          fi
+      - name: Build and verify the exact native OCI export
+        if: steps.retained.outputs.reuse != 'true'
         env:
           CPU: ${{ matrix.host.cpu }}
           BUILD_ARGS: ${{ matrix.image.buildArgs }}
-        run: |
-          test "$(docker version --format '{{.Server.Arch}}')" = "$CPU"
-          revision=$(git rev-parse HEAD)
-          docker buildx build --platform "linux/$CPU" --build-arg "$BUILD_ARGS" \
-            --label "org.opencontainers.image.revision=$revision" \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --provenance=mode=min \
-            --sbom=generator=docker/buildkit-syft-scanner@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430 \
-            --output type=oci,dest=image.tar .
-          config=$(python3 tools/oci.py stage image.tar staging "$CPU" "$revision")
-          skopeo copy oci:staging:candidate docker-archive:candidate.tar:runner-test:local
-          docker load --input candidate.tar
-          rm candidate.tar
-          python3 tools/oci.py loaded runner-test:local "$config"
-      - name: Exercise the exact SDKs in the candidate
-        env:
-          CPU: ${{ matrix.host.cpu }}
           VERSIONS: ${{ toJSON(matrix.image.versions) }}
         shell: pwsh
         run: |
-          ./tests/Test-Image.ps1 -Image runner-test:local -Architecture $env:CPU -SdkVersion (ConvertFrom-Json $env:VERSIONS) -RequireNative
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: inputs.retain && matrix.image.publish
+          Import-Module ./tools/Oci.psm1
+          if ((Invoke-Checked docker @('version', '--format', '{{.Server.Arch}}')) -cne $env:CPU) {
+            throw "Expected a native $env:CPU Docker engine."
+          }
+          New-RunnerBuilder native
+          $archive = Join-Path $PWD image.tar
+          $image = 'runner-test:local'
+          $revision = Invoke-Checked git @('rev-parse', 'HEAD')
+          New-RunnerArchive $archive native $image "linux/$env:CPU" Dockerfile $env:BUILD_ARGS $revision "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+          $report = Test-RunnerArchive $archive $image $env:CPU (ConvertFrom-Json $env:VERSIONS) $revision -RequireNative
+          "- linux/$env:CPU compressed layers: $($report.Images[$env:CPU].LayerBytes) bytes" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
+        if: inputs.retain && steps.retained.outputs.reuse != 'true'
         with:
           name: native-${{ matrix.image.variant }}-${{ matrix.host.cpu }}
           path: image.tar
           if-no-files-found: error
           compression-level: 0
-          retention-days: 2
+          retention-days: 7
 
   quality:
     name: Native quality gate

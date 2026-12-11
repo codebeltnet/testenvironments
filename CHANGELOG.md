@@ -6,7 +6,8 @@
 
 - Ubuntu 26.04 test runner with exact .NET SDK selection for AMD64 and ARM64.
 - Native functional verification and release promotion of verified OCI indexes.
-- Checksum-pinned local installer for Microsoft’s Visual Studio debugger.
+- Microsoft’s Visual Studio debugger preinstalled at `/vsdbg` for AMD64 and ARM64.
+- Durable release archives with signed OCI index provenance and deployment recovery.
 
 ### Changed
 
