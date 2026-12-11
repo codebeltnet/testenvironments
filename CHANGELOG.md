@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.0.1] - 2027-01-08
+## [1.0.1] - 2026-12-11
 
 This patch aligns the CI/CD presentation with established Codebelt practice, using DocFX as the reference. Image content, tags and the build-once release guarantees are unchanged.
 
@@ -10,12 +10,19 @@ This patch aligns the CI/CD presentation with established Codebelt practice, usi
 - Diagnostics and recovery guidance in the summaries for failed and partially completed runs,
 - Native verification records that bind each platform of an assembled release index to its native workload verification,
 - A deployment verification job that runs before Production approval. Promotion still verifies the release assets again on its own,
-- GitHub Actions workflow validation with actionlint in the native quality gate's planning job.
+- GitHub Actions workflow validation with actionlint in the native quality gate's planning job,
+- Regression tests for verifier digest binding, native record binding, rerun reuse and refusal, and summary accuracy when evidence is stale or incomplete.
 
 ### Changed
 
 - Workflow, job and step names now follow Codebelt conventions. Matrix jobs show only the SDK variant and architecture. The required check name `containers / Native quality gate` is unchanged,
-- Workflows are renamed `PR Flow`, `Release Flow` and `Deploy Docker Hub images`.
+- Workflows are renamed `PR Flow`, `Release Flow` and `Deploy Docker Hub images`,
+- Each native OCI export is retained together with its verification record as one artifact. A rerun reuses both or, if the verified export was never preserved, refuses to rebuild it,
+- Release assembly downloads exactly the two native exports of its variant.
+
+### Fixed
+
+- A failed upload of a summary record can no longer fail verification or leave a verified native export unrecoverable.
 
 ## [1.0.0] - 2026-12-11
 
@@ -38,5 +45,5 @@ This is the first versioned release of the Ubuntu 26.04 .NET test runner from a 
 - README covering the published images, SDK tag matrix, local builds, NuGet configuration, Visual Studio remote testing and the release process,
 - MIT license.
 
-[Unreleased]: https://github.com/codebeltnet/testenvironments/compare/v1.0.0...HEAD
+[1.0.1]: https://github.com/codebeltnet/testenvironments/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/codebeltnet/testenvironments/releases/tag/v1.0.0
