@@ -1,8 +1,8 @@
 # Changelog
 
-## [1.0.1] - 2027-01-08
+## [1.0.1] - TBD
 
-This patch aligns the CI/CD presentation with established Codebelt practice, using DocFX as the reference. Image content, tags and the build-once release guarantees are unchanged.
+This is a patch release with no breaking changes: it aligns the CI/CD presentation with established Codebelt conventions, adding GitHub Actions Job Summaries, pre-approval deployment verification, native verification record binding and workflow validation while keeping image content, tags and build-once release guarantees unchanged.
 
 ### Added
 
@@ -18,7 +18,8 @@ This patch aligns the CI/CD presentation with established Codebelt practice, usi
 - Workflow, job and step names now follow Codebelt conventions. Matrix jobs show only the SDK variant and architecture. The required check name `containers / Native quality gate` is unchanged,
 - Workflows are renamed `PR Flow`, `Release Flow` and `Deploy Docker Hub images`,
 - Each native OCI export is retained together with its verification record as one artifact. A rerun reuses both or, if the verified export was never preserved, refuses to rebuild it,
-- Release assembly downloads exactly the two native exports of its variant.
+- Release assembly downloads exactly the two native exports of its variant,
+- `README.md` and `AGENTS.md` updated for pre-approval deployment verification, Job Summaries and Codebelt CI/CD conventions.
 
 ### Fixed
 
