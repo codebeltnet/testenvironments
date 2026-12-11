@@ -77,13 +77,15 @@ jobs:
       - id: retained
         if: github.run_attempt != '1'
         name: Reuse an already signed and packaged variant
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          artifacts=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100")
-          if jq -e --arg name "release-assets-$VARIANT" 'any(.[].artifacts[]; .name == $name and (.expired | not))' <<< "$artifacts" >/dev/null; then
-            echo 'reuse=true' >> "$GITHUB_OUTPUT"
-          fi
+          # Packaging is deterministic and reads only retained native exports, so a variant that was never preserved is packaged again.
+          Import-Module ./tools/ReleaseAssets.psm1
+          $artifacts = (gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?per_page=100") -join "`n" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to list workflow artifacts.' }
+          if ((Get-RetainedAction $artifacts @() "release-assets-$env:VARIANT" '' '') -eq 'reuse') { 'reuse=true' >> $env:GITHUB_OUTPUT }
 
       - name: Install .NET SDK
         if: steps.retained.outputs.reuse != 'true'
@@ -91,20 +93,19 @@ jobs:
         with:
           versionPrecision: patch
 
-      - name: Download verified native OCI exports
+      - name: Download verified AMD64 OCI export and its verification record
         if: steps.retained.outputs.reuse != 'true'
         uses: actions/download-artifact@v8
         with:
-          pattern: native-${{ matrix.image.variant }}-*
-          path: inputs
+          name: native-${{ matrix.image.variant }}-amd64
+          path: inputs/native-${{ matrix.image.variant }}-amd64
 
-      - name: Download native verification records
+      - name: Download verified ARM64 OCI export and its verification record
         if: steps.retained.outputs.reuse != 'true'
         uses: actions/download-artifact@v8
         with:
-          pattern: native-record-*
-          path: records
-          merge-multiple: true
+          name: native-${{ matrix.image.variant }}-arm64
+          path: inputs/native-${{ matrix.image.variant }}-arm64
 
       - id: assemble
         name: Assemble exact native-verified AMD64 and ARM64 OCI index
@@ -144,16 +145,6 @@ jobs:
           DIGEST: ${{ steps.verify.outputs.digest }}
         run: ./tools/Release.ps1 Pack -Variant $env:VARIANT -Bundle $env:BUNDLE -ExpectedDigest $env:DIGEST
 
-      - name: Preserve release record for the release summary
-        if: steps.retained.outputs.reuse != 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-record-${{ matrix.image.variant }}
-          path: assets/${{ matrix.image.variant }}.release.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
-
       - name: Preserve packaged release assets
         if: steps.retained.outputs.reuse != 'true'
         uses: actions/upload-artifact@v7
@@ -162,6 +153,18 @@ jobs:
           path: assets/*
           compression-level: 0
           if-no-files-found: error
+          retention-days: 7
+
+      # A small copy for the release summary. The authoritative record travels inside the release assets.
+      - name: Publish release record for the summary
+        if: steps.retained.outputs.reuse != 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-record-${{ matrix.image.variant }}
+          path: assets/${{ matrix.image.variant }}.release.json
+          if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
   draft:

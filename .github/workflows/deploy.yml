@@ -93,12 +93,12 @@ jobs:
         env:
           VERIFIED_DIGEST: ${{ steps.verify.outputs.digest }}
         run: |
+          Import-Module ./tools/ReleaseAssets.psm1
           $record = Get-Content -LiteralPath "out/$env:VARIANT.verification.json" -Raw | ConvertFrom-Json
-          if ($record.indexDigest -cne $env:VERIFIED_DIGEST) {
-            throw "OCI verifier digest '$env:VERIFIED_DIGEST' does not match release record digest '$($record.indexDigest)'."
-          }
+          Assert-VerifierDigest $record.indexDigest $env:VERIFIED_DIGEST
 
-      - name: Preserve verification record for the deployment summary
+      - name: Publish verification record for the deployment summary
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: deployment-verification-${{ matrix.image.variant }}
@@ -171,12 +171,15 @@ jobs:
             Remove-Item -LiteralPath $env:REGISTRY_AUTH_FILE -ErrorAction SilentlyContinue
           }
 
-      - name: Preserve promotion record for the deployment summary
+      # Also published after a failed promotion, so the summary can show which aliases were reached.
+      - name: Publish promotion record for the deployment summary
+        if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: deployment-promotion-${{ matrix.image.variant }}
           path: out/${{ matrix.image.variant }}.promotion.json
-          if-no-files-found: error
+          if-no-files-found: ignore
           overwrite: true
           retention-days: 7
 
