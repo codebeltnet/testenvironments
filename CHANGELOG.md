@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.0.1] - 2026-12-11
+## [1.0.1] - 2027-01-08
 
 This patch aligns the CI/CD presentation with established Codebelt practice, using DocFX as the reference. Image content, tags and the build-once release guarantees are unchanged.
 
