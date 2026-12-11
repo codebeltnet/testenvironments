@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.0.1] - 2027-01-08
+
+This patch aligns the CI/CD presentation with established Codebelt practice, using DocFX as the reference. Image content, tags and the build-once release guarantees are unchanged.
+
+### Added
+
+- GitHub Actions Job Summaries for the PR, release and deployment workflows. They are generated from native verification, release, verification and promotion records and cover SDK versions, native AMD64 and ARM64 results, compressed image sizes, OCI archive sizes, index digests, integrity, provenance, Docker Hub tags and anonymous consumption,
+- Diagnostics and recovery guidance in the summaries for failed and partially completed runs,
+- Native verification records that bind each platform of an assembled release index to its native workload verification,
+- A deployment verification job that runs before Production approval. Promotion still verifies the release assets again on its own,
+- GitHub Actions workflow validation with actionlint in the native quality gate's planning job.
+
+### Changed
+
+- Workflow, job and step names now follow Codebelt conventions. Matrix jobs show only the SDK variant and architecture. The required check name `containers / Native quality gate` is unchanged,
+- Workflows are renamed `PR Flow`, `Release Flow` and `Deploy Docker Hub images`.
+
 ## [1.0.0] - 2026-12-11
 
 This is the first versioned release of the Ubuntu 26.04 .NET test runner from a public repository with CI/CD, following earlier images that were maintained locally and published to Docker Hub without a release process. The version transition is `initial` because this repository has no earlier version tag, and the release does not document breaking changes against those earlier images. It adds exact SDK selection for Linux AMD64 and ARM64, native verification, verified OCI index promotion and Docker Hub deployment.
@@ -21,4 +38,5 @@ This is the first versioned release of the Ubuntu 26.04 .NET test runner from a 
 - README covering the published images, SDK tag matrix, local builds, NuGet configuration, Visual Studio remote testing and the release process,
 - MIT license.
 
+[Unreleased]: https://github.com/codebeltnet/testenvironments/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/codebeltnet/testenvironments/releases/tag/v1.0.0
